@@ -13,19 +13,21 @@ import (
 
 // dirPicker is the modal directory browser shown when the TUI asks for a path.
 type dirPicker struct {
-	title    string
-	subtitle string
-	cwd      string
-	all      []string // unfiltered names; ".." first when a parent exists
-	entries  []string // names after the filter
-	cursor   int
-	offset   int
-	filter   string
-	editing  bool
-	err      string
-	chosen   string
-	confirm  string // directory awaiting y/esc (add-home only)
-	note     string // warning shown with confirm
+	title     string
+	subtitle  string
+	cwd       string
+	all       []string // unfiltered names; ".." first when a parent exists
+	entries   []string // names after the filter
+	cursor    int
+	offset    int
+	filter    string
+	editing   bool
+	err       string
+	chosen    string
+	confirm   string          // directory awaiting y/esc (add-home only)
+	note      string          // warning shown with confirm
+	showFiles bool            // list regular files as well as directories
+	files     map[string]bool // entry names that are files, when showFiles
 }
 
 type pickerResult int
@@ -92,6 +94,23 @@ func (m Model) updateDirPicker(key tea.KeyMsg) (Model, pickerResult, tea.Cmd) {
 				m.picker.err = err.Error()
 				return m, pickerStay, nil
 			}
+			if m.picker.showFiles {
+				st, statErr := os.Stat(p)
+				if statErr != nil {
+					m.picker.err = "no such file: " + p
+					return m, pickerStay, nil
+				}
+				if st.IsDir() {
+					m.endPathEdit()
+					m.picker.cwd = p
+					m.loadPickerDir()
+					return m, pickerStay, nil
+				}
+				if !st.Mode().IsRegular() {
+					m.picker.err = "not a file: " + p
+					return m, pickerStay, nil
+				}
+			}
 			m.picker.chosen = p
 			return m, pickerChosen, nil
 		}
@@ -114,12 +133,26 @@ func (m Model) updateDirPicker(key tea.KeyMsg) (Model, pickerResult, tea.Cmd) {
 			m.picker.chosen = m.picker.cwd
 			return m, pickerChosen, nil
 		}
+		if m.choosePickerFile() {
+			return m, pickerChosen, nil
+		}
 		m.pickerOpen()
 		return m, pickerStay, nil
 	case "right":
 		m.pickerOpen()
 		return m, pickerStay, nil
 	case " ":
+		if m.picker.showFiles {
+			if m.choosePickerFile() {
+				return m, pickerChosen, nil
+			}
+			if m.pickerHighlighted() == ".." {
+				m.pickerUp()
+				return m, pickerStay, nil
+			}
+			m.pickerOpen()
+			return m, pickerStay, nil
+		}
 		m.pickerChooseHighlighted()
 		if m.picker.chosen != "" {
 			return m, pickerChosen, nil
@@ -189,12 +222,22 @@ func (m *Model) pickerChooseHighlighted() {
 	}
 }
 
+// choosePickerFile selects the highlighted regular file when the picker lists files.
+func (m *Model) choosePickerFile() bool {
+	name := m.pickerHighlighted()
+	if name == "" || !m.picker.files[name] {
+		return false
+	}
+	m.picker.chosen = filepath.Join(m.picker.cwd, name)
+	return true
+}
+
 func (m *Model) pickerOpen() {
 	if len(m.picker.entries) == 0 || m.picker.cursor < 0 || m.picker.cursor >= len(m.picker.entries) {
 		return
 	}
 	name := m.picker.entries[m.picker.cursor]
-	if name == "." {
+	if name == "." || m.picker.files[name] {
 		return
 	}
 	next := m.picker.cwd
@@ -260,16 +303,22 @@ func (m *Model) loadPickerDir() {
 	m.picker.cursor = 0
 	m.picker.offset = 0
 	m.picker.err = ""
-	entries, err := readSubdirs(m.picker.cwd)
+	entries, files, err := readPickerEntries(m.picker.cwd, m.picker.showFiles)
+	m.picker.files = files
 	if err != nil {
 		m.picker.err = err.Error()
+		m.picker.files = nil
 		entries = nil
 		if filepath.Dir(m.picker.cwd) != m.picker.cwd {
 			entries = []string{".."}
 		}
 	}
-	// "." chooses the directory being browsed.
-	m.picker.all = append([]string{"."}, entries...)
+	if m.picker.showFiles {
+		m.picker.all = entries
+	} else {
+		// "." chooses the directory being browsed.
+		m.picker.all = append([]string{"."}, entries...)
+	}
 	m.applyPickerFilter()
 }
 
@@ -400,6 +449,8 @@ func (m Model) renderDirPicker() string {
 		label := name
 		if name == "." {
 			label = ". (use this directory)"
+		} else if m.picker.showFiles && name != ".." && !m.picker.files[name] {
+			label = name + "/"
 		}
 		line := "  " + label
 		if i == m.picker.cursor {
@@ -436,6 +487,9 @@ func (m Model) renderDirPicker() string {
 	}
 
 	hint := "enter open · space select · type to filter · / or ~ path · esc cancel"
+	if m.picker.showFiles {
+		hint = "enter open or select · space select file · type to filter · / or ~ path · esc cancel"
+	}
 	if m.picker.editing {
 		hint = "enter use path · esc back to directories"
 	}
@@ -565,27 +619,42 @@ func defaultStartDir() string {
 }
 
 func readSubdirs(cwd string) ([]string, error) {
+	names, _, err := readPickerEntries(cwd, false)
+	return names, err
+}
+
+// readPickerEntries lists child directories, plus regular files when withFiles.
+// ".." is first when cwd has a parent. Symlinks are followed via os.Stat.
+func readPickerEntries(cwd string, withFiles bool) ([]string, map[string]bool, error) {
 	ents, err := os.ReadDir(cwd)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	var dirs []string
+	var names []string
+	files := map[string]bool{}
 	for _, e := range ents {
 		name := e.Name()
 		if name == "" || name == "." || name == ".." {
 			continue
 		}
 		st, err := os.Stat(filepath.Join(cwd, name))
-		if err != nil || !st.IsDir() {
+		if err != nil {
 			continue
 		}
-		dirs = append(dirs, name)
+		if st.IsDir() {
+			names = append(names, name)
+			continue
+		}
+		if withFiles && st.Mode().IsRegular() {
+			names = append(names, name)
+			files[name] = true
+		}
 	}
-	sort.Slice(dirs, func(i, j int) bool {
-		return strings.ToLower(dirs[i]) < strings.ToLower(dirs[j])
+	sort.Slice(names, func(i, j int) bool {
+		return strings.ToLower(names[i]) < strings.ToLower(names[j])
 	})
 	if filepath.Dir(cwd) != cwd {
-		return append([]string{".."}, dirs...), nil
+		names = append([]string{".."}, names...)
 	}
-	return dirs, nil
+	return names, files, nil
 }

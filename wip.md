@@ -1,6 +1,6 @@
 # agents-session-manager — work in progress
 
-Status doc. Last updated: 2026-10-07.
+Status doc. Last updated: 2026-11-01.
 
 ## What this is
 
@@ -18,8 +18,39 @@ agents' own resume commands find them again.
 A session is **orphaned** when the project path recorded in its transcript no
 longer exists on disk.
 
-## Current state (2026-10-07)
+## Current state (2026-11-01)
 
+- **File export / import** (not released): `e` then `f`, and `i`, plus
+  `export-file` / `import-file`. A portable `.session.json` carries turns,
+  title, model, and the original project path. Import on another machine
+  asks for a local project directory (`--cwd` when the recorded path is
+  not a directory here) and writes a new id into whichever harness you
+  pick. The source harness does not need to be installed. Agy export
+  (file and direct export / migrate) now reads user prompts and assistant
+  replies from the `gemini_coder.Step` protobuf; before this it was
+  title-only. Tool steps and thinking stay in the conversation database,
+  and the text chunks of one reply are joined into one assistant turn.
+  Claude and Codex exports also carry tool calls with their results
+  (`tools` on assistant messages in the file; input capped at 8 KB,
+  output at 16 KB). On import they become readable text inside the
+  assistant turn (`[Tool call: …]` / `[Tool result]`, capped at 1.5 KB /
+  3 KB each), never native tool records. Agy, Grok, Qwen and Muse exports
+  are still text-only. Claude API error notices and sidechains are skipped.
+  Imported history has a budget like t3code's provider handoff
+  (`internal/agents/xfer_budget.go`): 64 KB by default
+  (`ASM_IMPORT_BUDGET`). Over it, tool calls shrink to 300 B / 400 B,
+  then whole exchanges are kept last, first, then newest to oldest, and a
+  note opens the history. This session (197 KB rendered) imports as
+  56 KB with 1 of 8 exchanges left out. t3code itself never replays
+  native tool calls either; its handoff keeps shell commands with output,
+  file names only for edits, and drops other tools and reasoning.
+  Agy import writes those turns back into a conversation database and a
+  summary row, creating `conversation_summaries.db` when the home has
+  never launched agy. Verified that agy 1.4.12 finds and decodes an
+  imported conversation (no sign-in); not yet verified that a signed-in
+  resume gives the model the imported history.
+  Muse without `session-index.db` names the imported session from its
+  first prompt.
 - **v0.2.0** (2026-10-07): directory picker for remap/add-home, add-home
   confirm, `~` expansion, e2e test fix. Released from `main` via
   GoReleaser on the `v0.2.0` tag.
@@ -156,7 +187,7 @@ Extra per-agent artifacts that must move with the project:
 main.go                     # TUI entry + scan/remap/rename/export/config subcommands
 internal/model/             # Session type
 internal/agents/            # claude.go codex.go grok.go agy.go qwen.go muse.go + guard.go/proc*.go
-                            # xfer*.go (export/migrate), store.go (extra-home helpers)
+                            # xfer*.go (export/migrate and .session.json files), store.go (extra-home helpers)
 internal/config/            # extra-home settings file (~/.agents-session-manager/config.json)
 internal/migrate/           # Plan/Action types + Apply engine (backup+execute)
 internal/ui/                # Bubble Tea model (ui.go), rendering (view.go), dir picker (picker.go)

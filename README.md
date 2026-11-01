@@ -30,8 +30,20 @@ resume command.
 - **Export / migrate between agents** — `e` then `c` to **export**
   (copy) or `m` to **migrate** (copy, then archive the source). CLI:
   `export --from --to [--move]`. The copy gets a new UUID; turns are
-  rewritten into the target's native files. Agy bodies are protobuf, so
-  an export *from* agy is title-only.
+  rewritten into the target's native files. An export from agy copies
+  each user prompt and assistant reply out of the conversation database.
+  An import into agy writes that database plus a summary row. A home that
+  has never launched agy gets the summary database and the default CLI
+  project config.
+- **Export / import a file** — `e` then `f` writes the selected session
+  to a portable `.session.json` file. Copy that file to another machine
+  and `i` imports it into any agent there. The file does not need the
+  source harness. CLI: `export-file --from --out` and
+  `import-file --file --to [--cwd]`. It keeps the turns, title, model,
+  and the original project path, and leaves out local artifact paths.
+  Import assigns a new UUID and records a project directory that exists
+  on this machine. An agy file carries the same user and assistant turns.
+  Claude and Codex files also carry each tool call with its result.
 - **Soft delete** — `x` archives artifacts into the backup dir (never
   `rm`).
 - **Resume handoff** — `r` suspends the TUI and runs the agent's resume
@@ -49,8 +61,8 @@ resume command.
 - **Safe writes** — preview, backup, copy-modify-swap, lock probes
   around the swap, then a delta check. A mismatch warns about possible
   concurrent-writer corruption.
-- **Headless CLI** — `scan`, `remap`, `rename`, `export`, `config`
-  (see below).
+- **Headless CLI** — `scan`, `remap`, `rename`, `export`, `export-file`,
+  `import-file`, `config` (see below).
 - **Builds and releases** — Linux, Windows, macOS × amd64 and arm64,
   `CGO_ENABLED=0`. GitHub Releases from a `v*` tag via GoReleaser.
 
@@ -147,7 +159,8 @@ Keys:
 | `enter` / `d` / `?` | session detail pane |
 | `m` | remap: **all** sessions sharing the selected session's agent + project path. A directory picker opens for the new path |
 | `n` | rename display title / session name (UUID unchanged) |
-| `e` | export (copy) or migrate (copy + archive source) to another agent |
+| `e` | export (copy) or migrate (copy + archive source) to another agent. Then `f` writes a portable `.session.json` file |
+| `i` | import a `.session.json` transcript into an agent |
 | `x` | delete (soft: artifacts archived to the backup dir) |
 | `r` | resume handoff in the session's project dir (see resume commands below) |
 | `a` | add an extra home for the **selected agent tab** (claude/codex/grok/qwen/muse). Same directory picker as remap, then a confirm |
@@ -173,10 +186,39 @@ Export / migrate: select a session → `e` → `c` to **export** (copy) or
 `m` to **migrate** (copy, then archive the source) → pick the target
 agent → preview → `y`. The copy gets a new UUID. Turns are converted to
 the target's native transcript so this tool (and the target CLI, when it
-scans the same files) can list them. Agy conversation bodies are
-protobuf, so an export from agy carries the title only. Export onto the
-same store is a duplicate with a new ID; migrate onto the same store is
-refused.
+scans the same files) can list them. An export from agy copies each user
+prompt and assistant reply. An import into agy writes the conversation
+database and a summary row, creating the summary database when the home
+has never launched agy. Export onto the same store is a duplicate
+with a new ID; migrate onto the same store is refused.
+
+Export to a file: select a session → `e` → `f`. The same directory
+picker opens. Choosing a directory writes `<title>.session.json` there;
+`/` types a full file path. Preview → `y` writes the file. The source
+session stays where it is. An existing file is overwritten, and the
+previous bytes are copied to the backup dir first.
+
+Tool calls and the import budget: a Claude or Codex export keeps every
+tool call (name, input, result, error flag) on its assistant turn; the
+file stores up to 8 KB of input and 16 KB of output per call. Imports
+write tool calls as readable text inside the assistant turn
+(`[Tool call: Bash]` … `[Tool result]` …), never as native tool records,
+so the target model sees what was run and what came back. The imported
+history is capped at 64 KB (`ASM_IMPORT_BUDGET`, in bytes, minimum
+8192). Over the cap, tool inputs and results are shortened first; if it
+still does not fit, whole exchanges are kept in this order: the last
+one, the first one, then newest to oldest. A note at the start of the
+history says what was left out. Thinking blocks, attachments, Claude
+Code's own error notices and subagent sidechains are not exported.
+
+Import from a file: `i` opens a file picker (directories and files).
+Enter opens a directory or selects a `.session.json` file. Pick the
+target agent, then the project directory **on this machine**. The path
+saved in the file is only a default when that directory exists here, so
+a file from another computer is not written at the other computer's
+path. Preview → `y`. The copy gets a new UUID. `import-file --cwd` is
+that local directory; omit it only when the recorded path is already a
+directory on this machine.
 
 Resume commands: `claude --resume <id>`, `codex resume <id>`,
 `grok --resume <id>`, `agy --conversation <id>`, `qwen --resume <id>`,
@@ -201,23 +243,30 @@ Resume commands: `claude --resume <id>`, `codex resume <id>`,
 ./agents-session-manager export --from claude --to grok --id 0664494f-279a-4d7d-a398-2c83039d6885 --yes
 ./agents-session-manager export --from qwen --to claude --name "hi from qwen" --move --yes
 
+# write a portable transcript, then load it into any agent
+./agents-session-manager export-file --from claude --id 0664494f-279a-4d7d-a398-2c83039d6885 --out ~/sessions/widget.session.json --yes
+./agents-session-manager import-file --file ~/sessions/widget.session.json --to grok --yes
+./agents-session-manager import-file --file ~/sessions/widget.session.json --to qwen --cwd /path/to/project --yes
+
 # extra homes (also: --claude-dir, --codex-dir, --grok-dir, --qwen-dir, --muse-dir)
 ./agents-session-manager config list
 ./agents-session-manager config add-dir grok /path/to/alt-grok
 ./agents-session-manager config rm-dir grok /path/to/alt-grok
 ```
 
-`remap`, `rename`, and `export` print the plan and ask for confirmation
-unless `--yes` is given. `--session` accepts either a GUID or a title;
-`--id` / `--name` are the same selectors spelled out. A title must match
-exactly one session (case-insensitive). Multiple homes for the same
-agent need `--store` (`remap`/`rename`) or `--from-store` / `--to-store`
-(`export`).
+`remap`, `rename`, `export`, `export-file`, and `import-file` print the
+plan and ask for confirmation unless `--yes` is given. `--session`
+accepts either a GUID or a title. `--id` / `--name` are the same
+selectors spelled out. A title must match exactly one session
+(case-insensitive). Multiple homes for the same agent need `--store`
+(`remap`/`rename`), `--from-store` (`export` / `export-file`), or
+`--to-store` (`export` / `import-file`).
 
 ## Safety model
 
-- **Preview first** — remap, export/migrate, and headless mutating
-  commands show the full action list before anything touches disk.
+- **Preview first** — remap, export/migrate, file export/import, and
+  headless mutating commands show the full action list before anything
+  touches disk.
 - **Backup before every mutation** — originals are copied to
   `~/.agents-session-manager/backups/<timestamp>-<agent>/` (including the
   sqlite index) before the corresponding action runs. Deletes are *moves*
@@ -229,18 +278,22 @@ agent need `--store` (`remap`/`rename`) or `--from-store` / `--to-store`
   `~/.grok/active_sessions.json` (pid still alive), agy conversations
   whose `presence/<id>.lock` is flocked, qwen `.runtime.json` pids that
   are still alive, and muse `.session.lock` files that are flocked are
-  refused by remap/delete/rename/export/migrate.
+  refused by remap/delete/rename/export/migrate. Export to a file is
+  refused while the source agent is locked. Import from a file is
+  refused while the target agent is locked.
 - **Running-agent lock** — per agent. If `claude` / `codex` / `grok` /
   `agy` / `qwen` / `muse` is running (process `comm` match, including
   `muse-bin-*` prefix and `qwen-code` on a node cmdline, or a live
   activity marker), that agent's filter tab is red. Selecting the tab
   shows a short `LOCKED  PID …` line for that store only. Remap/delete/
-  rename/export/migrate are refused. Locks are re-detected every second
+  rename/export/migrate/file import into that agent are refused, as is
+  export of its sessions to a file. Locks are re-detected every second
   while the TUI is open (and immediately after a scan, apply, resume, or
   `L`), so an agent that starts or exits after the manager launched is
   reflected without a restart. Stale marker PIDs that now belong to some
   other process are ignored. Resume handoff is still allowed. Headless
-  `remap` / `rename` / `export` refuse too; `scan` does not.
+  `remap` / `rename` / `export` / `export-file` / `import-file` refuse
+  too; `scan` does not.
 - **Copy-modify-swap writes** — every in-place mutation is applied to a
   sibling work copy of a snapshot, then swapped over the original. The
   writer probes for a live agent before the snapshot, before the swap,

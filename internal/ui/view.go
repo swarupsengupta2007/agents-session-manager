@@ -63,7 +63,7 @@ func (m Model) View() string {
 	b.WriteString("\n")
 	b.WriteString(m.renderFooter())
 	screen := b.String()
-	if m.mode == modeRemapInput || m.mode == modeAddStore {
+	if m.pickerOpenMode() {
 		return placeOverlay(screen, m.renderDirPicker(), m.width, m.height)
 	}
 	return screen
@@ -341,17 +341,30 @@ func (m Model) renderTransferPick() string {
 	b.WriteString("  " + dimStyle.Render(s.Cwd) + "\n\n")
 	b.WriteString("  " + activeStyle.Render("c") + "  export  — copy the transcript to another agent\n")
 	b.WriteString("  " + activeStyle.Render("m") + "  migrate — copy, then archive the source session\n")
+	b.WriteString("  " + activeStyle.Render("f") + "  file    — write a portable .session.json transcript\n")
 	return b.String()
 }
 
 func (m Model) renderTransferTarget() string {
 	var b strings.Builder
 	verb := "Export to"
-	if m.xferMode == agents.TransferMigrate {
+	switch m.xferMode {
+	case agents.TransferMigrate:
 		verb = "Migrate to"
+	case agents.TransferImportFile:
+		verb = "Import file into"
 	}
 	b.WriteString(headerStyle.Render(verb + " which agent?"))
-	b.WriteString("\n\n")
+	b.WriteString("\n")
+	if m.xferMode == agents.TransferImportFile && m.xferFile != "" {
+		b.WriteString(dimStyle.Render("  " + m.xferFile))
+		b.WriteString("\n")
+		if m.importOrigin != "" {
+			b.WriteString(dimStyle.Render("  exported from " + m.importOrigin))
+			b.WriteString("\n")
+		}
+	}
+	b.WriteString("\n")
 	for i, ai := range m.xferTargets {
 		a := m.agents[ai]
 		label := "  " + agents.AgentLabel(a) + "  " + dimStyle.Render(a.Root())
@@ -369,17 +382,40 @@ func (m Model) renderPlanPreview() string {
 		p = m.xferPlan
 	}
 	var b strings.Builder
-	if p.Transfer != "" {
+	switch p.Transfer {
+	case agents.TransferExportFile:
+		b.WriteString(headerStyle.Render(fmt.Sprintf("Export to file — %s", p.FromKind)))
+		b.WriteString("\n")
+		if p.NewTitle != "" {
+			b.WriteString(fmt.Sprintf("  title           %s\n", p.NewTitle))
+		}
+		if m.xferFile != "" {
+			b.WriteString(fmt.Sprintf("  file            %s\n", m.xferFile))
+		}
+	case agents.TransferImportFile:
+		b.WriteString(headerStyle.Render(fmt.Sprintf("Import from file — %s → %s", p.FromKind, p.ToKind)))
+		b.WriteString("\n")
+		b.WriteString(fmt.Sprintf("  new session id  %s\n", p.NewID))
+		if p.NewTitle != "" {
+			b.WriteString(fmt.Sprintf("  title           %s\n", p.NewTitle))
+		}
+		if m.importOrigin != "" && m.importOrigin != p.OldCwd {
+			b.WriteString(fmt.Sprintf("  exported from   %s\n", m.importOrigin))
+		}
+		if p.OldCwd != "" {
+			b.WriteString(fmt.Sprintf("  project         %s\n", p.OldCwd))
+		}
+	case "":
+		b.WriteString(headerStyle.Render(fmt.Sprintf("Migration plan — %s", p.Agent)))
+		b.WriteString("\n")
+		b.WriteString(fmt.Sprintf("  %s  →  %s\n", boldPath(p.OldCwd), boldPath(p.NewCwd)))
+	default:
 		b.WriteString(headerStyle.Render(fmt.Sprintf("%s plan — %s → %s", p.Transfer, p.FromKind, p.ToKind)))
 		b.WriteString("\n")
 		b.WriteString(fmt.Sprintf("  new session id  %s\n", p.NewID))
 		if p.NewTitle != "" {
 			b.WriteString(fmt.Sprintf("  title           %s\n", p.NewTitle))
 		}
-	} else {
-		b.WriteString(headerStyle.Render(fmt.Sprintf("Migration plan — %s", p.Agent)))
-		b.WriteString("\n")
-		b.WriteString(fmt.Sprintf("  %s  →  %s\n", boldPath(p.OldCwd), boldPath(p.NewCwd)))
 	}
 	b.WriteString(dimStyle.Render(fmt.Sprintf("  originals will be copied to %s before any change", m.backupRoot)))
 	b.WriteString("\n\n")
@@ -403,10 +439,38 @@ func (m Model) renderStatus() string {
 	case m.applying:
 		return m.spinner.View() + " applying migration…"
 	case m.mode == modeTransferPick:
-		return "c export (copy) · m migrate (move) · esc cancel"
+		return "c export (copy) · m migrate (move) · f file · esc cancel"
 	case m.mode == modeTransferTarget:
+		if m.xferMode == agents.TransferImportFile {
+			return "↑/↓ choose the agent to import into · enter choose a project directory · esc back"
+		}
 		return "↑/↓ choose target agent · enter preview · esc back"
+	case m.mode == modeExportFile:
+		if m.errMsg != "" {
+			return errStyle.Render("✗ " + truncate(m.errMsg, m.width))
+		}
+		return "Export to file — choose a directory, or type a file path"
+	case m.mode == modeImportFile:
+		if m.errMsg != "" {
+			return errStyle.Render("✗ " + truncate(m.errMsg, m.width))
+		}
+		return "Import a .session.json transcript into an agent"
+	case m.mode == modeImportProject:
+		if m.errMsg != "" {
+			return errStyle.Render("✗ " + truncate(m.errMsg, m.width))
+		}
+		return "Choose the project directory on this machine"
 	case m.mode == modeTransferPreview:
+		if m.xferPlan != nil && m.xferMode == agents.TransferExportFile {
+			return fmt.Sprintf("Export %s to %s — %d actions. %s to write, %s to cancel.",
+				m.xferPlan.FromKind, truncate(m.xferFile, 40),
+				len(m.xferPlan.Actions), activeStyle.Render("y"), dimStyle.Render("esc"))
+		}
+		if m.xferPlan != nil && m.xferMode == agents.TransferImportFile {
+			return fmt.Sprintf("Import into %s as %s — %d actions. %s to apply, %s to cancel.",
+				m.xferPlan.ToKind, truncate(m.xferPlan.NewID, 13),
+				len(m.xferPlan.Actions), activeStyle.Render("y"), dimStyle.Render("esc"))
+		}
 		return fmt.Sprintf("%s %s → %s as %s — %d actions. %s to apply, %s to cancel.",
 			m.xferMode, m.xferPlan.FromKind, m.xferPlan.ToKind, truncate(m.xferPlan.NewID, 13),
 			len(m.xferPlan.Actions), activeStyle.Render("y"), dimStyle.Render("esc"))
@@ -460,7 +524,7 @@ func (m Model) renderStatus() string {
 
 func (m Model) footerKeys() string {
 	switch m.mode {
-	case modeRemapInput, modeAddStore:
+	case modeRemapInput, modeAddStore, modeExportFile, modeImportProject:
 		if m.picker.confirm != "" {
 			return "y add · esc back to directories"
 		}
@@ -468,6 +532,11 @@ func (m Model) footerKeys() string {
 			return "enter use path · esc back to directories"
 		}
 		return "↑/↓ move · enter open · space select · ←/backspace up · . row uses this directory · type to filter · / or ~ type a path · esc cancel"
+	case modeImportFile:
+		if m.picker.editing {
+			return "enter use path · esc back"
+		}
+		return "↑/↓ move · enter open or select file · space select file · type to filter · / or ~ type a path · esc cancel"
 	case modeRemapPreview:
 		return "y apply · esc cancel"
 	case modeDeleteConfirm:
@@ -475,13 +544,13 @@ func (m Model) footerKeys() string {
 	case modeRenameInput:
 		return "enter save · esc cancel"
 	case modeTransferPick:
-		return "c export · m migrate · esc cancel"
+		return "c export · m migrate · f file · esc cancel"
 	case modeTransferTarget:
 		return "↑/↓ target · enter preview · esc back"
 	case modeTransferPreview:
 		return "y apply · esc back"
 	default:
-		return "↑/↓ move · enter detail · m remap · e export/migrate · n rename · x delete · r resume · a extra-dir · / search · tab/S-tab agent · o orphans · L locks · R refresh · q quit"
+		return "↑/↓ move · enter detail · m remap · e export/migrate · i import file · n rename · x delete · r resume · a extra-dir · / search · tab/S-tab agent · o orphans · L locks · R refresh · q quit"
 	}
 }
 

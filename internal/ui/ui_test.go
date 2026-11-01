@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -805,5 +806,152 @@ func TestDirPickerTildePathEdit(t *testing.T) {
 	m = send(t, m, key("enter"))
 	if m.mode != modeRemapInput || !strings.Contains(m.View(), "~user") {
 		t.Fatalf("~user should be refused in the picker, mode=%v\n%s", m.mode, m.View())
+	}
+}
+
+func TestExportFileRefusesUnreadableSession(t *testing.T) {
+	m := fixtureModel(t)
+	m = send(t, m, key("e"))
+	m = send(t, m, key("f"))
+	if m.mode != modeTransferPick || m.errMsg == "" {
+		t.Fatalf("expected an extract error, mode=%v err=%q", m.mode, m.errMsg)
+	}
+	if !strings.Contains(m.View(), "file") {
+		t.Fatalf("file option missing:\n%s", m.View())
+	}
+}
+
+func TestExportAndImportFileFlow(t *testing.T) {
+	t.Setenv("GROK_HOME", "")
+	home := t.TempDir()
+	cwd := filepath.Join(home, "proj")
+	if err := os.MkdirAll(cwd, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	id := "aaaaaaaa-1111-2222-3333-444444444444"
+	root := filepath.Join(home, ".claude")
+	dir := filepath.Join(root, "projects", agents.EncodePath(cwd))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	native := filepath.Join(dir, id+".jsonl")
+	content := strings.Join([]string{
+		`{"type":"user","cwd":"` + cwd + `","timestamp":"2026-08-01T10:00:01Z","message":{"role":"user","content":"hello from file"}}`,
+		`{"type":"assistant","cwd":"` + cwd + `","timestamp":"2026-08-01T10:00:02Z","message":{"role":"assistant","content":[{"type":"text","text":"world reply"}]}}`,
+		`{"type":"ai-title","aiTitle":"File round trip","sessionId":"` + id + `"}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(native, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	claude := agents.NewClaudeAt(root)
+	grok := agents.NewGrok(home)
+	backup := filepath.Join(home, "backups")
+	m := New([]agents.Agent{claude, grok}, backup)
+	m = send(t, m, tea.WindowSizeMsg{Width: 120, Height: 40})
+	m = send(t, m, sessionsLoadedMsg{sessions: []model.Session{{
+		Kind: model.Claude, ID: id, Cwd: cwd, Title: "File round trip",
+		File: native, Store: claude.Root(), Messages: 2,
+	}}})
+
+	m = send(t, m, key("e"))
+	m = send(t, m, key("f"))
+	if m.mode != modeExportFile || !strings.Contains(m.View(), "Export transcript to file") {
+		t.Fatalf("export picker missing, mode=%v err=%q\n%s", m.mode, m.errMsg, m.View())
+	}
+	out := filepath.Join(home, "out.session.json")
+	m = send(t, m, key("/"))
+	m.input.SetValue(out)
+	m = send(t, m, key("enter"))
+	if m.mode != modeTransferPreview || m.xferPlan == nil || m.xferFile != out {
+		t.Fatalf("export preview: mode=%v file=%s err=%q", m.mode, m.xferFile, m.errMsg)
+	}
+	if !strings.Contains(m.View(), "Export to file") || !strings.Contains(m.View(), out) {
+		t.Fatalf("preview missing path:\n%s", m.View())
+	}
+	if _, err := migrate.Apply(m.xferPlan, m.backupRoot); err != nil {
+		t.Fatal(err)
+	}
+
+	// Browse to the file, then import it into grok.
+	m = New([]agents.Agent{claude, grok}, backup)
+	m = send(t, m, tea.WindowSizeMsg{Width: 120, Height: 40})
+	m = send(t, m, sessionsLoadedMsg{sessions: nil})
+	m = send(t, m, key("i"))
+	if m.mode != modeImportFile || !m.picker.showFiles {
+		t.Fatalf("import picker: mode=%v showFiles=%v", m.mode, m.picker.showFiles)
+	}
+	m = send(t, m, key("/"))
+	m.input.SetValue(home)
+	m = send(t, m, key("enter"))
+	if m.mode != modeImportFile || m.picker.cwd != home {
+		t.Fatalf("directory path should open, mode=%v cwd=%s err=%q", m.mode, m.picker.cwd, m.errMsg)
+	}
+	found := false
+	for _, name := range m.picker.entries {
+		if name == "out.session.json" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("file not listed: %+v", m.picker.entries)
+	}
+	moved := false
+	for i := 0; i < len(m.picker.entries)+1; i++ {
+		if m.picker.entries[m.picker.cursor] == "out.session.json" {
+			moved = true
+			break
+		}
+		m = send(t, m, key("down"))
+	}
+	if !moved {
+		t.Fatalf("could not highlight out.session.json in %+v", m.picker.entries)
+	}
+	m = send(t, m, key("enter"))
+	if m.mode != modeTransferTarget || m.xferFile != out {
+		t.Fatalf("target: mode=%v file=%s err=%q", m.mode, m.xferFile, m.errMsg)
+	}
+	m = send(t, m, key("down")) // grok is the second agent
+	m = send(t, m, key("enter"))
+	if m.mode != modeImportProject || !strings.Contains(m.View(), "Project directory on this machine") || !strings.Contains(m.View(), "exported from") {
+		t.Fatalf("project picker: mode=%v err=%q\n%s", m.mode, m.errMsg, m.View())
+	}
+	local := filepath.Join(home, "elsewhere")
+	if err := os.MkdirAll(local, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	m = send(t, m, key("/"))
+	m.input.SetValue(local)
+	m = send(t, m, key("enter"))
+	if m.mode != modeTransferPreview || m.xferPlan == nil || m.xferPlan.ToKind != string(model.Grok) {
+		t.Fatalf("import preview: mode=%v plan=%+v err=%q", m.mode, m.xferPlan, m.errMsg)
+	}
+	if m.xferPlan.OldCwd != local || m.xferPlan.NewTitle != "File round trip" {
+		t.Fatalf("import meta: %+v", m.xferPlan)
+	}
+	if !strings.Contains(m.View(), "exported from") {
+		t.Fatalf("preview should name the original project:\n%s", m.View())
+	}
+	if _, err := migrate.Apply(m.xferPlan, m.backupRoot); err != nil {
+		t.Fatal(err)
+	}
+	got, err := grok.Scan(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Title != "File round trip" || got[0].Cwd != local || got[0].ID == id {
+		t.Fatalf("imported grok session: %+v", got)
+	}
+}
+
+func TestImportFileEscapeCancels(t *testing.T) {
+	m := fixtureModel(t)
+	m = send(t, m, key("i"))
+	if m.mode != modeImportFile {
+		t.Fatalf("mode=%v", m.mode)
+	}
+	m = send(t, m, key("esc"))
+	if m.mode != modeList || m.xferFile != "" {
+		t.Fatalf("esc should cancel import, mode=%v file=%q", m.mode, m.xferFile)
 	}
 }

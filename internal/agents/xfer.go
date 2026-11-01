@@ -7,23 +7,49 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"agents-session-manager/internal/migrate"
 	"agents-session-manager/internal/model"
 )
 
 const (
-	TransferExport  = "export"
-	TransferMigrate = "migrate"
+	TransferExport     = "export"
+	TransferMigrate    = "migrate"
+	TransferExportFile = "export-file"
+	TransferImportFile = "import-file"
 )
 
 // Message is one user/assistant turn extracted from a native transcript.
+// An assistant message may carry the tool calls it made after its text, in
+// order, with their results.
 type Message struct {
 	Role  string // user | assistant
 	Text  string
 	Time  time.Time
 	Model string
+	Tools []ToolCall
 }
+
+// ToolCall is one tool invocation and its result. Input is the tool's
+// arguments as the source recorded them (usually JSON); Output is the
+// result text. Both are capped when extracted.
+type ToolCall struct {
+	ID      string `json:"id,omitempty"`
+	Name    string `json:"name"`
+	Input   string `json:"input,omitempty"`
+	Output  string `json:"output,omitempty"`
+	IsError bool   `json:"is_error,omitempty"`
+}
+
+// Size caps. The stored caps bound the portable file; the render caps bound
+// how much of each call the target model reads after import.
+const (
+	toolInputStoreCap   = 8 << 10
+	toolOutputStoreCap  = 16 << 10
+	toolInputRenderCap  = 1500
+	toolOutputRenderCap = 3000
+)
 
 // Transcript is the portable session we copy between agents.
 type Transcript struct {
@@ -94,6 +120,140 @@ func (t *Transcript) add(role, text, model string, ts time.Time) {
 		ts = time.Now().UTC()
 	}
 	t.Messages = append(t.Messages, Message{Role: role, Text: text, Time: ts, Model: model})
+}
+
+// addJoined is add, except that assistant text right after an assistant
+// message with no tool calls is appended to it, so one reply written in
+// pieces stays one turn. Text after a tool call starts a new message, which
+// keeps text and tool calls in their real order.
+func (t *Transcript) addJoined(role, text, model string, ts time.Time) {
+	if n := len(t.Messages); role == "assistant" && n > 0 && t.Messages[n-1].Role == "assistant" && len(t.Messages[n-1].Tools) == 0 {
+		if s := strings.TrimSpace(text); s != "" && !skipExportText(s) {
+			if t.Messages[n-1].Text == "" {
+				t.Messages[n-1].Text = s
+			} else {
+				t.Messages[n-1].Text += "\n\n" + s
+			}
+		}
+		return
+	}
+	t.add(role, text, model, ts)
+}
+
+// addTool records a tool call on the current assistant message, starting
+// one when the last message is not from the assistant.
+func (t *Transcript) addTool(tc ToolCall, model string, ts time.Time) {
+	tc.Name = strings.TrimSpace(tc.Name)
+	if tc.Name == "" {
+		tc.Name = "tool"
+	}
+	tc.Input = capText(strings.TrimSpace(tc.Input), toolInputStoreCap)
+	tc.Output = capText(tc.Output, toolOutputStoreCap)
+	if n := len(t.Messages); n > 0 && t.Messages[n-1].Role == "assistant" {
+		t.Messages[n-1].Tools = append(t.Messages[n-1].Tools, tc)
+		return
+	}
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	}
+	t.Messages = append(t.Messages, Message{Role: "assistant", Time: ts, Model: model, Tools: []ToolCall{tc}})
+}
+
+// setToolResult fills in the result of the most recent call with this id.
+// A result whose call was not seen is dropped.
+func (t *Transcript) setToolResult(id, output string, isErr bool) {
+	if id == "" {
+		return
+	}
+	for i := len(t.Messages) - 1; i >= 0; i-- {
+		tools := t.Messages[i].Tools
+		for j := len(tools) - 1; j >= 0; j-- {
+			if tools[j].ID == id {
+				tools[j].Output = capText(strings.TrimSpace(output), toolOutputStoreCap)
+				tools[j].IsError = isErr
+				return
+			}
+		}
+	}
+}
+
+// renderTurns is the transcript as plain text turns: tool calls become
+// readable text inside the assistant turn, in order, and consecutive
+// assistant messages are joined so one reply stays one turn. inCap and
+// outCap bound each tool call's input and result.
+func (t *Transcript) renderTurns(inCap, outCap int) []Message {
+	out := make([]Message, 0, len(t.Messages))
+	for _, m := range t.Messages {
+		text := strings.TrimSpace(m.Text)
+		if len(m.Tools) > 0 {
+			parts := make([]string, 0, len(m.Tools)+1)
+			if text != "" {
+				parts = append(parts, text)
+			}
+			for _, tc := range m.Tools {
+				parts = append(parts, renderTool(tc, inCap, outCap))
+			}
+			text = strings.Join(parts, "\n\n")
+		}
+		if text == "" {
+			continue
+		}
+		if n := len(out); m.Role == "assistant" && n > 0 && out[n-1].Role == "assistant" {
+			out[n-1].Text += "\n\n" + text
+			continue
+		}
+		out = append(out, Message{Role: m.Role, Text: text, Time: m.Time, Model: m.Model})
+	}
+	return out
+}
+
+func renderTool(tc ToolCall, inCap, outCap int) string {
+	var b strings.Builder
+	b.WriteString("[Tool call: " + tc.Name + "]")
+	if in := capText(tc.Input, inCap); in != "" {
+		b.WriteString("\n" + in)
+	}
+	if tc.IsError {
+		b.WriteString("\n[Tool result: error]")
+	} else {
+		b.WriteString("\n[Tool result]")
+	}
+	if out := capText(tc.Output, outCap); out != "" {
+		b.WriteString("\n" + out)
+	} else {
+		b.WriteString("\n(no output)")
+	}
+	return b.String()
+}
+
+// capText keeps at most n bytes of s, cut on a rune boundary, and says how
+// much was left out.
+func capText(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	cut := n
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + fmt.Sprintf("\n… [%d more bytes truncated]", len(s)-cut)
+}
+
+// compactJSON renders a decoded JSON value on one line.
+func compactJSON(v any) string {
+	if v == nil {
+		return ""
+	}
+	if s, ok := v.(string); ok {
+		return s
+	}
+	var b strings.Builder
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false) // keep && and <tag> readable
+	if err := enc.Encode(v); err != nil {
+		return ""
+	}
+	return strings.TrimSuffix(b.String(), "\n")
 }
 
 func skipExportText(s string) bool {
@@ -222,6 +382,7 @@ func ExtractTranscript(a Agent, s model.Session) (*Transcript, error) {
 }
 
 func importPlan(a Agent, t *Transcript, newID string) (*migrate.Plan, error) {
+	t = t.forImport()
 	switch x := a.(type) {
 	case *Claude:
 		return x.ImportPlan(t, newID)

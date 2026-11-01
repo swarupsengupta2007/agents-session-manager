@@ -41,6 +41,12 @@ func main() {
 		case "export":
 			runExport(rest[1:], opts)
 			return
+		case "export-file":
+			runExportFile(rest[1:], opts)
+			return
+		case "import-file":
+			runImportFile(rest[1:], opts)
+			return
 		case "config":
 			runConfig(rest[1:])
 			return
@@ -115,6 +121,12 @@ Usage:
                                     (--agent --to [--id|--name|--session] [--store] [--yes])
   agents-session-manager export     copy a session to another agent
                                     (--from --to [--id|--name|--session] [--move] [--yes])
+  agents-session-manager export-file
+                                    write a session to a portable .session.json
+                                    (--from --out [--id|--name|--session] [--from-store] [--yes])
+  agents-session-manager import-file
+                                    load a .session.json into an agent
+                                    (--file --to [--cwd] [--to-store] [--yes])
   agents-session-manager config     list/add/remove extra agent home dirs
 
 Global (repeatable; persist with "config add-dir <agent> PATH" or TUI a):
@@ -136,6 +148,10 @@ The TUI re-detects locks every second (press L to refresh now).
 Writes snapshot, mutate a copy, swap, then verify the on-disk delta.
 e export/migrate copies a transcript into another agent's store
 (--move archives the source after a successful copy).
+f on that menu writes a portable .session.json file. i imports that file
+into any agent (export-file / import-file do the same headlessly).
+Agy export copies user prompts and assistant replies, including exports to a file.
+Agy import writes those turns into a conversation database and a summary row.
 A process only locks the home dir it is actually using (env / open files).
 agy has no relocatable home.
 `)
@@ -522,6 +538,167 @@ func runExport(args []string, opts agents.DiscoverOptions) {
 	} else {
 		fmt.Printf("✓ exported to %s %s\nbackup: %s\n", plan.ToKind, plan.NewID, rep.BackupDir)
 	}
+}
+
+func runExportFile(args []string, opts agents.DiscoverOptions) {
+	fs := flag.NewFlagSet("export-file", flag.ExitOnError)
+	from := fs.String("from", "", "source agent (claude|codex|grok|agy|qwen|muse)")
+	out := fs.String("out", "", "destination .session.json file, or a directory")
+	id := fs.String("id", "", "session GUID")
+	name := fs.String("name", "", "current session title/name")
+	session := fs.String("session", "", "GUID or current title")
+	fromStore := fs.String("from-store", "", "source storage root when multiple homes exist")
+	yes := fs.Bool("yes", false, "apply without confirmation")
+	fs.Parse(args)
+
+	fail := func(format string, a ...any) {
+		fmt.Fprintf(os.Stderr, "error: "+format+"\n", a...)
+		os.Exit(1)
+	}
+	if *from == "" || strings.TrimSpace(*out) == "" {
+		fail("--from and --out are required")
+	}
+	sel := sessionSelector(*session, *id, *name)
+	if sel == "" {
+		fail("pass --id, --name, or --session")
+	}
+	dest, err := agents.ExpandUserPath(*out)
+	if err != nil {
+		fail("%v", err)
+	}
+
+	as := agents.DiscoverWith(opts)
+	src, err := pickAgent(as, *from, *fromStore)
+	if err != nil {
+		fail("%v", err)
+	}
+	if err := agents.ProbeUnlocked([]agents.Agent{src}); err != nil {
+		fail("%s", err)
+	}
+	ss, errs := agents.ScanAll(context.Background(), []agents.Agent{src})
+	for kind, e := range errs {
+		fmt.Fprintf(os.Stderr, "scan warning: %s: %v\n", kind, e)
+	}
+	found, err := findSession(ss, sel)
+	if err != nil {
+		fail("%v", err)
+	}
+	dest, err = agents.ExportDestination(dest, agents.SessionFileName(found.Title, found.ID))
+	if err != nil {
+		fail("%v", err)
+	}
+	plan, err := agents.ExportFilePlan(src, found, dest)
+	if err != nil {
+		fail("%v", err)
+	}
+	fmt.Printf("export-file %s %s\n  → %s\n", found.Kind, found.ID, dest)
+	for _, a := range plan.Actions {
+		fmt.Printf("  - %s\n", a.Desc)
+	}
+	if !confirmApply(*yes) {
+		fmt.Println("aborted")
+		return
+	}
+	if err := agents.ProbeUnlocked([]agents.Agent{src}); err != nil {
+		fail("%s", err)
+	}
+	rep, err := migrate.ApplyWith(plan, backupRoot(), func() error {
+		return agents.ProbeUnlocked([]agents.Agent{src})
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed: %v\nbackup: %s\n", err, rep.BackupDir)
+		os.Exit(1)
+	}
+	printApplyWarnings(rep)
+	fmt.Printf("✓ exported transcript to %s\n", dest)
+	if rep != nil && rep.BackupDir != "" {
+		fmt.Printf("backup: %s\n", rep.BackupDir)
+	}
+}
+
+func runImportFile(args []string, opts agents.DiscoverOptions) {
+	fs := flag.NewFlagSet("import-file", flag.ExitOnError)
+	file := fs.String("file", "", "portable .session.json transcript")
+	to := fs.String("to", "", "target agent (claude|codex|grok|agy|qwen|muse)")
+	cwd := fs.String("cwd", "", "project directory on this machine (required when the path in the file is not a directory here)")
+	toStore := fs.String("to-store", "", "target storage root when multiple homes exist")
+	yes := fs.Bool("yes", false, "apply without confirmation")
+	fs.Parse(args)
+
+	fail := func(format string, a ...any) {
+		fmt.Fprintf(os.Stderr, "error: "+format+"\n", a...)
+		os.Exit(1)
+	}
+	if strings.TrimSpace(*file) == "" || *to == "" {
+		fail("--file and --to are required")
+	}
+	path, err := agents.ExpandUserPath(*file)
+	if err != nil {
+		fail("%v", err)
+	}
+
+	as := agents.DiscoverWith(opts)
+	dst, err := pickAgent(as, *to, *toStore)
+	if err != nil {
+		fail("%v", err)
+	}
+	if err := agents.ProbeUnlocked([]agents.Agent{dst}); err != nil {
+		fail("%s", err)
+	}
+	plan, err := agents.ImportFilePlan(dst, path, *cwd)
+	if err != nil {
+		fail("%v", err)
+	}
+	fmt.Printf("import-file %s\n  → %s %s\n", path, plan.ToKind, plan.NewID)
+	if plan.NewTitle != "" {
+		fmt.Printf("  title %s\n", plan.NewTitle)
+	}
+	if tr, err := agents.ReadTranscriptFile(path); err == nil && tr.Cwd != "" && tr.Cwd != plan.OldCwd {
+		fmt.Printf("  exported from %s\n", tr.Cwd)
+	}
+	if plan.OldCwd != "" {
+		fmt.Printf("  project %s\n", plan.OldCwd)
+	}
+	for _, a := range plan.Actions {
+		fmt.Printf("  - %s\n", a.Desc)
+	}
+	if !confirmApply(*yes) {
+		fmt.Println("aborted")
+		return
+	}
+	if err := agents.ProbeUnlocked([]agents.Agent{dst}); err != nil {
+		fail("%s", err)
+	}
+	rep, err := migrate.ApplyWith(plan, backupRoot(), func() error {
+		return agents.ProbeUnlocked([]agents.Agent{dst})
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed: %v\nbackup: %s\n", err, rep.BackupDir)
+		os.Exit(1)
+	}
+	printApplyWarnings(rep)
+	fmt.Printf("✓ imported into %s %s\nbackup: %s\n", plan.ToKind, plan.NewID, rep.BackupDir)
+}
+
+func sessionSelector(session, id, name string) string {
+	sel := strings.TrimSpace(session)
+	if sel == "" {
+		sel = strings.TrimSpace(id)
+	}
+	if sel == "" {
+		sel = strings.TrimSpace(name)
+	}
+	return sel
+}
+
+func confirmApply(yes bool) bool {
+	if yes {
+		return true
+	}
+	fmt.Print("Apply? [y/N] ")
+	var answer string
+	fmt.Scanln(&answer)
+	return answer == "y" || answer == "Y"
 }
 
 func pickAgent(as []agents.Agent, name, store string) (agents.Agent, error) {

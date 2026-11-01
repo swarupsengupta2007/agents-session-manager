@@ -32,6 +32,9 @@ const (
 	modeTransferPick
 	modeTransferTarget
 	modeTransferPreview
+	modeExportFile
+	modeImportFile
+	modeImportProject
 )
 
 type sessionsLoadedMsg struct {
@@ -99,11 +102,14 @@ type Model struct {
 	deleteTarget *model.Session
 	renameTarget *model.Session
 
-	xferSrc     *model.Session
-	xferMode    string // export | migrate
-	xferTargets []int  // indexes into m.agents
-	xferDstIdx  int    // index into xferTargets
-	xferPlan    *migrate.Plan
+	xferSrc      *model.Session
+	xferMode     string // export | migrate | export-file | import-file
+	xferTargets  []int  // indexes into m.agents
+	xferDstIdx   int    // index into xferTargets
+	xferPlan     *migrate.Plan
+	xferFile     string // portable transcript path (export destination or import source)
+	exportName   string // file name used when a directory is chosen
+	importOrigin string // project path recorded in the file, possibly from another machine
 
 	applying bool
 	spinner  spinner.Model
@@ -303,7 +309,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
-		if m.mode == modeRemapInput || m.mode == modeAddStore {
+		if m.pickerOpenMode() {
 			m.pickerEnsureVisible()
 			if m.picker.editing {
 				m.syncPickerInputWidth()
@@ -336,7 +342,19 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.errMsg = msg.err.Error()
 			return m, detectLocksCmd(m.agents, false)
 		}
-		if msg.plan.Transfer == agents.TransferExport {
+		if msg.plan.Transfer == agents.TransferExportFile {
+			path := m.xferFile
+			if path == "" && len(msg.plan.Actions) > 0 {
+				path = msg.plan.Actions[0].Src
+			}
+			m.status = "✓ exported transcript to " + path
+			if msg.report != nil && msg.report.BackupDir != "" {
+				m.status += " · backup: " + msg.report.BackupDir
+			}
+		} else if msg.plan.Transfer == agents.TransferImportFile {
+			m.status = fmt.Sprintf("✓ imported into %s as %s · backup: %s",
+				msg.plan.ToKind, msg.plan.NewID, msg.report.BackupDir)
+		} else if msg.plan.Transfer == agents.TransferExport {
 			m.status = fmt.Sprintf("✓ exported %s → %s as %s · backup: %s",
 				msg.plan.FromKind, msg.plan.ToKind, msg.plan.NewID, msg.report.BackupDir)
 		} else if msg.plan.Transfer == agents.TransferMigrate {
@@ -370,7 +388,12 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.xferSrc = nil
 		m.xferPlan = nil
 		m.xferTargets = nil
-		if s := m.selected(); s != nil {
+		m.xferFile = ""
+		m.exportName = ""
+		m.importOrigin = ""
+		if msg.plan.Transfer == agents.TransferImportFile && msg.plan.NewID != "" {
+			m.focusKey = &sessionKey{kind: model.Kind(msg.plan.ToKind), id: msg.plan.NewID}
+		} else if s := m.selected(); s != nil {
 			m.focusKey = &sessionKey{s.Kind, s.ID, s.Store}
 		}
 		return m, tea.Batch(m.scanCmd(), detectLocksCmd(m.agents, false))
@@ -438,6 +461,12 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.updateTransferTarget(key)
 	case modeTransferPreview:
 		return m.updateTransferPreview(key)
+	case modeExportFile:
+		return m.updateExportFile(key)
+	case modeImportFile:
+		return m.updateImportFile(key)
+	case modeImportProject:
+		return m.updateImportProject(key)
 	default:
 		return m.updateList(key)
 	}
@@ -525,6 +554,8 @@ func (m Model) updateList(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.startRename()
 	case "e":
 		return m.startTransfer()
+	case "i":
+		return m.startImportFile()
 	case "r":
 		return m.startResume()
 	case "a":
@@ -861,7 +892,16 @@ func (m Model) clearTransfer() Model {
 	m.xferPlan = nil
 	m.xferTargets = nil
 	m.xferDstIdx = 0
+	m.xferFile = ""
+	m.exportName = ""
+	m.importOrigin = ""
+	m.endPathEdit()
 	return m
+}
+
+func (m Model) pickerOpenMode() bool {
+	return m.mode == modeRemapInput || m.mode == modeAddStore ||
+		m.mode == modeExportFile || m.mode == modeImportFile || m.mode == modeImportProject
 }
 
 func (m Model) updateTransferPick(key tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -872,7 +912,134 @@ func (m Model) updateTransferPick(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.enterTransferTarget(agents.TransferExport)
 	case "m", "2":
 		return m.enterTransferTarget(agents.TransferMigrate)
+	case "f", "3":
+		return m.startExportFile()
 	}
+	return m, nil
+}
+
+func (m Model) startExportFile() (tea.Model, tea.Cmd) {
+	if m.xferSrc == nil {
+		return m, nil
+	}
+	src, ok := m.agentFor(*m.xferSrc)
+	if !ok {
+		m.errMsg = "no agent adapter for " + string(m.xferSrc.Kind)
+		return m.clearTransfer(), nil
+	}
+	if _, err := agents.ExtractTranscript(src, *m.xferSrc); err != nil {
+		m.errMsg = err.Error()
+		return m, nil
+	}
+	m.xferMode = agents.TransferExportFile
+	m.exportName = agents.SessionFileName(m.xferSrc.Title, m.xferSrc.ID)
+	m.errMsg = ""
+	m.mode = modeExportFile
+	m = m.openPicker("Export transcript to file", "file name "+m.exportName+" — or type a full path", pickerHome())
+	return m, nil
+}
+
+func (m Model) updateExportFile(key tea.KeyMsg) (tea.Model, tea.Cmd) {
+	m, res, cmd := m.updateDirPicker(key)
+	switch res {
+	case pickerCancel:
+		m.mode = modeTransferPick
+		m.endPathEdit()
+		m.errMsg = ""
+		return m, nil
+	case pickerChosen:
+		return m.finishExportPath(m.picker.chosen)
+	}
+	return m, cmd
+}
+
+func (m Model) finishExportPath(chosen string) (tea.Model, tea.Cmd) {
+	dest, err := agents.ExportDestination(chosen, m.exportName)
+	if err != nil {
+		m.picker.err = err.Error()
+		m.errMsg = err.Error()
+		return m, nil
+	}
+	src, ok := m.agentFor(*m.xferSrc)
+	if !ok {
+		m.errMsg = "no source agent adapter"
+		return m.clearTransfer(), nil
+	}
+	plan, err := agents.ExportFilePlan(src, *m.xferSrc, dest)
+	if err != nil {
+		m.picker.err = err.Error()
+		m.errMsg = err.Error()
+		return m, nil
+	}
+	m.xferFile = dest
+	m.xferPlan = plan
+	m.mode = modeTransferPreview
+	m.endPathEdit()
+	m.errMsg = ""
+	return m, nil
+}
+
+func pickerHome() string {
+	if home, err := os.UserHomeDir(); err == nil {
+		if st, err := os.Stat(home); err == nil && st.IsDir() {
+			return home
+		}
+	}
+	return defaultStartDir()
+}
+
+func (m Model) startImportFile() (tea.Model, tea.Cmd) {
+	if len(m.agents) == 0 {
+		m.errMsg = "no agent to import into"
+		return m, nil
+	}
+	m.xferSrc = nil
+	m.xferMode = agents.TransferImportFile
+	m.xferPlan = nil
+	m.xferTargets = nil
+	m.xferFile = ""
+	m.errMsg = ""
+	m.mode = modeImportFile
+	m = m.openPicker("Import transcript file", "choose a .session.json file", pickerHome())
+	m.picker.showFiles = true
+	m.loadPickerDir()
+	return m, nil
+}
+
+func (m Model) updateImportFile(key tea.KeyMsg) (tea.Model, tea.Cmd) {
+	m, res, cmd := m.updateDirPicker(key)
+	switch res {
+	case pickerCancel:
+		return m.clearTransfer(), nil
+	case pickerChosen:
+		return m.finishImportPath(m.picker.chosen)
+	}
+	return m, cmd
+}
+
+func (m Model) finishImportPath(path string) (tea.Model, tea.Cmd) {
+	tr, err := agents.ReadTranscriptFile(path)
+	if err != nil {
+		m.picker.err = err.Error()
+		m.errMsg = err.Error()
+		return m, nil
+	}
+	m.importOrigin = tr.Cwd
+	var targets []int
+	for i := range m.agents {
+		targets = append(targets, i)
+	}
+	if len(targets) == 0 {
+		m.picker.err = "no agent to import into"
+		return m, nil
+	}
+	m.xferFile = path
+	m.xferTargets = targets
+	m.xferDstIdx = 0
+	m.xferMode = agents.TransferImportFile
+	m.mode = modeTransferTarget
+	m.endPathEdit()
+	m.errMsg = ""
 	return m, nil
 }
 
@@ -904,8 +1071,15 @@ func (m Model) enterTransferTarget(mode string) (tea.Model, tea.Cmd) {
 func (m Model) updateTransferTarget(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch key.String() {
 	case "esc":
-		m.mode = modeTransferPick
 		m.xferTargets = nil
+		m.xferPlan = nil
+		if m.xferMode == agents.TransferImportFile {
+			m.mode = modeImportFile
+			m.picker.showFiles = true
+			m.loadPickerDir()
+			return m, nil
+		}
+		m.mode = modeTransferPick
 		return m, nil
 	case "up", "k":
 		if m.xferDstIdx > 0 {
@@ -916,12 +1090,55 @@ func (m Model) updateTransferTarget(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.xferDstIdx++
 		}
 	case "enter":
+		if m.xferMode == agents.TransferImportFile {
+			return m.startImportProject()
+		}
 		return m.buildTransferPreview()
 	}
 	return m, nil
 }
 
+func (m Model) startImportProject() (tea.Model, tea.Cmd) {
+	if m.xferFile == "" || m.xferDstIdx < 0 || m.xferDstIdx >= len(m.xferTargets) {
+		return m, nil
+	}
+	dst := m.agents[m.xferTargets[m.xferDstIdx]]
+	if msg := m.lockRefuseAgent(dst, "import"); msg != "" {
+		m.errMsg = msg
+		return m, nil
+	}
+	sub := "exported from " + m.importOrigin
+	if strings.TrimSpace(m.importOrigin) == "" {
+		sub = "the file has no project path"
+	}
+	start := pickerHome()
+	if st, err := os.Stat(m.importOrigin); err == nil && st.IsDir() {
+		start = pickerStart(m.importOrigin)
+	}
+	m.mode = modeImportProject
+	m.errMsg = ""
+	m = m.openPicker("Project directory on this machine", sub, start)
+	return m, nil
+}
+
+func (m Model) updateImportProject(key tea.KeyMsg) (tea.Model, tea.Cmd) {
+	m, res, cmd := m.updateDirPicker(key)
+	switch res {
+	case pickerCancel:
+		m.mode = modeTransferTarget
+		m.endPathEdit()
+		m.errMsg = ""
+		return m, nil
+	case pickerChosen:
+		return m.buildImportPreview()
+	}
+	return m, cmd
+}
+
 func (m Model) buildTransferPreview() (tea.Model, tea.Cmd) {
+	if m.xferMode == agents.TransferImportFile {
+		return m.buildImportPreview()
+	}
 	if m.xferSrc == nil || m.xferDstIdx < 0 || m.xferDstIdx >= len(m.xferTargets) {
 		return m, nil
 	}
@@ -951,6 +1168,28 @@ func (m Model) buildTransferPreview() (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m Model) buildImportPreview() (tea.Model, tea.Cmd) {
+	if m.xferFile == "" || m.xferDstIdx < 0 || m.xferDstIdx >= len(m.xferTargets) {
+		return m, nil
+	}
+	dst := m.agents[m.xferTargets[m.xferDstIdx]]
+	if msg := m.lockRefuseAgent(dst, "import"); msg != "" {
+		m.errMsg = msg
+		return m, nil
+	}
+	plan, err := agents.ImportFilePlan(dst, m.xferFile, m.picker.chosen)
+	if err != nil {
+		m.picker.err = err.Error()
+		m.errMsg = err.Error()
+		return m, nil
+	}
+	m.endPathEdit()
+	m.xferPlan = plan
+	m.mode = modeTransferPreview
+	m.errMsg = ""
+	return m, nil
+}
+
 func (m Model) lockRefuseAgent(a agents.Agent, verb string) string {
 	l, ok := m.lockForAgent(a)
 	if !ok {
@@ -963,12 +1202,44 @@ func (m Model) lockRefuseAgent(a agents.Agent, verb string) string {
 func (m Model) updateTransferPreview(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch key.String() {
 	case "esc", "n", "q":
-		m.mode = modeTransferTarget
 		m.xferPlan = nil
+		if m.xferMode == agents.TransferExportFile {
+			m.mode = modeExportFile
+			return m, nil
+		}
+		if m.xferMode == agents.TransferImportFile {
+			m.mode = modeImportProject
+			return m, nil
+		}
+		m.mode = modeTransferTarget
 		return m, nil
 	case "y", "enter":
 		if m.xferPlan == nil {
 			return m, nil
+		}
+		if m.xferMode == agents.TransferExportFile {
+			if m.xferSrc != nil {
+				if msg := m.lockRefuse(*m.xferSrc, "export"); msg != "" {
+					m.errMsg = msg
+					return m, nil
+				}
+			}
+			m.applying = true
+			m.errMsg = ""
+			return m, tea.Batch(applyCmd(m.xferPlan, m.backupRoot, m.agents), m.spinner.Tick)
+		}
+		if m.xferMode == agents.TransferImportFile {
+			if m.xferDstIdx < 0 || m.xferDstIdx >= len(m.xferTargets) {
+				return m, nil
+			}
+			dst := m.agents[m.xferTargets[m.xferDstIdx]]
+			if msg := m.lockRefuseAgent(dst, "import"); msg != "" {
+				m.errMsg = msg
+				return m, nil
+			}
+			m.applying = true
+			m.errMsg = ""
+			return m, tea.Batch(applyCmd(m.xferPlan, m.backupRoot, m.agents), m.spinner.Tick)
 		}
 		if src, ok := m.agentFor(*m.xferSrc); ok {
 			if msg := m.lockRefuseAgent(src, m.xferMode); msg != "" && m.xferMode == agents.TransferMigrate {

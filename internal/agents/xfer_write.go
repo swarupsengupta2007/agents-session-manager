@@ -1,7 +1,6 @@
 package agents
 
 import (
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -11,8 +10,6 @@ import (
 
 	"agents-session-manager/internal/migrate"
 	"agents-session-manager/internal/model"
-
-	_ "modernc.org/sqlite"
 )
 
 func (c *Claude) ImportPlan(t *Transcript, newID string) (*migrate.Plan, error) {
@@ -142,7 +139,7 @@ func (g *Grok) ImportPlan(t *Transcript, newID string) (*migrate.Plan, error) {
 
 func (a *Agy) ImportPlan(t *Transcript, newID string) (*migrate.Plan, error) {
 	t.ensureMeta()
-	dbBytes, err := agyMinimalDB(len(t.Messages))
+	dbBytes, err := agyConversationDB(newID, t)
 	if err != nil {
 		return nil, err
 	}
@@ -155,18 +152,37 @@ func (a *Agy) ImportPlan(t *Transcript, newID string) (*migrate.Plan, error) {
 	})
 	plan.Add(migrate.Action{Kind: migrate.AppendJSONL, Src: a.historyPath(), New: string(line),
 		Desc: fmt.Sprintf("append agy history for %s", newID)})
-	if _, err := os.Stat(a.summariesPath()); err == nil {
-		uris, _ := json.Marshal([]string{"file://" + t.Cwd})
+	switch _, err := os.Stat(a.summariesPath()); {
+	case err == nil:
+		doc := keepExistingColumns(a.summariesPath(), "conversation_summaries", agySummaryDoc(newID, t))
 		plan.Add(migrate.Action{
 			Kind: migrate.SQLiteJSONUpsert, Src: a.summariesPath(), SessionID: newID,
 			Table: "conversation_summaries", Column: "conversation_id",
-			New: mustJSON(map[string]any{
-				"conversation_id": newID, "title": t.Title, "preview": t.Title,
-				"step_count": len(t.Messages), "last_modified_time": rfc3339(t.Updated),
-				"workspace_uris": string(uris),
-			}),
+			New:  mustJSON(doc),
 			Desc: fmt.Sprintf("index agy conversation %s", newID),
 		})
+	case os.IsNotExist(err):
+		// agy looks conversations up in this index. A home that has never
+		// launched agy does not have the file yet, so create the same
+		// schema agy writes on first launch.
+		sumBytes, err := agySummariesDB(newID, t)
+		if err != nil {
+			return nil, err
+		}
+		plan.Add(migrate.Action{Kind: migrate.WriteFile, Src: a.summariesPath(), New: string(sumBytes),
+			Desc: fmt.Sprintf("write agy conversation summaries for %s", newID)})
+	default:
+		return nil, err
+	}
+	proj := filepath.Join(a.gemini, "config", "projects", agyDefaultProjectID+".json")
+	if _, err := os.Stat(proj); os.IsNotExist(err) {
+		body, _ := json.MarshalIndent(map[string]any{
+			"id":               agyDefaultProjectID,
+			"name":             "CLI Project",
+			"projectResources": map[string]any{},
+		}, "", "  ")
+		plan.Add(migrate.Action{Kind: migrate.WriteFile, Src: proj, New: string(body) + "\n",
+			Desc: "write agy default project config"})
 	}
 	return plan, nil
 }
@@ -296,34 +312,4 @@ func prettyJSON(v any) string {
 		return mustJSON(v) + "\n"
 	}
 	return string(b) + "\n"
-}
-
-func agyMinimalDB(steps int) ([]byte, error) {
-	if steps < 1 {
-		steps = 1
-	}
-	dir, err := os.MkdirTemp("", "asm-agy-")
-	if err != nil {
-		return nil, err
-	}
-	defer os.RemoveAll(dir)
-	path := filepath.Join(dir, "conv.db")
-	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := db.Exec(`CREATE TABLE steps (idx INTEGER)`); err != nil {
-		db.Close()
-		return nil, err
-	}
-	for i := 0; i < steps; i++ {
-		if _, err := db.Exec(`INSERT INTO steps (idx) VALUES (?)`, i); err != nil {
-			db.Close()
-			return nil, err
-		}
-	}
-	if err := db.Close(); err != nil {
-		return nil, err
-	}
-	return os.ReadFile(path)
 }
